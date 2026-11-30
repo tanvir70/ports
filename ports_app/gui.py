@@ -133,6 +133,19 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             )
 
     def _install_shortcuts(self) -> None:
+        shortcut_ctrl = Gtk.ShortcutController()
+        shortcut_ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+        shortcuts = [
+            ("<Control>f", lambda *_: (self._search_entry.grab_focus(), True)[1]),
+            ("<Control>r", lambda *_: (self._on_manual_refresh_clicked(), True)[1]),
+            ("F5", lambda *_: (self._on_manual_refresh_clicked(), True)[1]),
+        ]
+        for trigger_str, callback in shortcuts:
+            trigger = Gtk.ShortcutTrigger.parse_string(trigger_str)
+            action = Gtk.CallbackAction.new(callback)
+            shortcut_ctrl.add_shortcut(Gtk.Shortcut.new(trigger, action))
+        self.add_controller(shortcut_ctrl)
+
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
@@ -145,12 +158,6 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         state: Gdk.ModifierType,
     ) -> bool:
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        if ctrl and keyval in (Gdk.KEY_f, Gdk.KEY_F):
-            self._search_entry.grab_focus()
-            return True
-        if (ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R)) or keyval == Gdk.KEY_F5:
-            self._on_manual_refresh_clicked()
-            return True
         if (
             ctrl
             and keyval in (Gdk.KEY_c, Gdk.KEY_C)
@@ -194,6 +201,20 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         auto_box.append(auto_lbl)
         auto_box.append(self._auto_switch)
         header.pack_start(auto_box)
+
+        group_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        group_box.set_margin_start(8)
+        group_lbl = Gtk.Label(label="Group Interfaces")
+        group_lbl.add_css_class("dim-label")
+        self._group_switch = Gtk.Switch()
+        self._group_switch.set_active(self._view_config.group_interfaces)
+        self._group_switch.set_tooltip_text(
+            "Group multi-interface bindings sharing (PID, Name, Port) into one row"
+        )
+        self._group_switch.connect("notify::active", self._on_group_switch_toggled)
+        group_box.append(group_lbl)
+        group_box.append(self._group_switch)
+        header.pack_start(group_box)
 
         self._columns_menu_btn = Gtk.MenuButton(label="Columns & View")
         self._columns_menu_btn.set_icon_name("view-columns-symbolic")
@@ -393,6 +414,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             for key, btn in self._column_check_buttons.items():
                 btn.set_active(key in self._view_config.visible_columns)
             self._group_chk.set_active(self._view_config.group_interfaces)
+            self._group_switch.set_active(self._view_config.group_interfaces)
         finally:
             self._updating_checks = False
 
@@ -412,6 +434,15 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             return
         self._view_config = self._view_config.with_group_interfaces(button.get_active())
         self._config_store.save(self._view_config)
+        self._sync_column_checkboxes()
+        self.refresh_bindings()
+
+    def _on_group_switch_toggled(self, switch: Gtk.Switch, *_: object) -> None:
+        if self._updating_checks:
+            return
+        self._view_config = self._view_config.with_group_interfaces(switch.get_active())
+        self._config_store.save(self._view_config)
+        self._sync_column_checkboxes()
         self.refresh_bindings()
 
     def _on_preset_default_clicked(self, *_: object) -> None:
@@ -429,16 +460,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         self.refresh_bindings()
 
     def _on_auto_refresh_toggled(self, switch: Gtk.Switch, *_: object) -> None:
-        self._view_config = ViewConfig(
-            visible_columns=self._view_config.visible_columns,
-            auto_refresh=switch.get_active(),
-            refresh_interval_sec=self._view_config.refresh_interval_sec,
-            group_interfaces=self._view_config.group_interfaces,
-            protocol_filter=self._view_config.protocol_filter,
-            bind_scope_filter=self._view_config.bind_scope_filter,
-            attribution_filter=self._view_config.attribution_filter,
-            connection_mode=self._view_config.connection_mode,
-        )
+        self._view_config = self._view_config.with_auto_refresh(switch.get_active())
         self._config_store.save(self._view_config)
         self._sync_timer()
 
@@ -629,8 +651,10 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         filtered = self._inspector.list_bindings(current_filt)
         if self._view_config.group_interfaces:
             displayed = self._inspector.group_bindings(filtered)
+            total_for_mode = len(self._inspector.group_bindings(all_for_mode))
         else:
             displayed = filtered
+            total_for_mode = len(all_for_mode)
 
         self._bindings = displayed
 
@@ -646,7 +670,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             dict(ALL_COLUMNS)[k] for k in self._view_config.visible_columns
         )
         self._title_widget.set_subtitle(
-            f"Showing {len(displayed)} of {len(all_for_mode)} Port Bindings  •  Columns: {cols_summary}"
+            f"Showing {len(displayed)} of {total_for_mode} Port Bindings  •  Columns: {cols_summary}"
         )
 
         if not displayed:

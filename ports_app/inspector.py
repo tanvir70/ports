@@ -95,6 +95,12 @@ class SystemAdapter(TypingProtocol):
     def terminate_process(self, pid: int, sig: int) -> None:
         ...
 
+    def stop_managed_unit(self, unit: str) -> None:
+        ...
+
+    def get_current_user(self) -> str:
+        ...
+
 
 DEFAULT_COLUMNS: Tuple[str, ...] = ("pid", "name", "port")
 
@@ -144,7 +150,6 @@ _WELL_KNOWN_DEV_PORTS: Dict[int, str] = {
 }
 
 _DOCKER_CGROUP_RE = re.compile(r"docker[-/]([0-9a-f]{12,64})")
-_CONTAINERD_CGROUP_RE = re.compile(r"cri-containerd[-/]([0-9a-f]{12,64})")
 _SYSTEMD_SERVICE_RE = re.compile(r"/([^/\s]+\.service)\b")
 
 
@@ -169,9 +174,6 @@ def extract_managed_unit(cgroup_text: str) -> str:
         docker_match = _DOCKER_CGROUP_RE.search(line)
         if docker_match:
             return f"docker:{docker_match.group(1)[:12]}"
-        containerd_match = _CONTAINERD_CGROUP_RE.search(line)
-        if containerd_match:
-            return f"container:{containerd_match.group(1)[:12]}"
         if "/system.slice/" in line:
             services = _SYSTEMD_SERVICE_RE.findall(line)
             if services:
@@ -272,6 +274,9 @@ class ViewConfig:
 
     def with_group_interfaces(self, enabled: bool) -> ViewConfig:
         return replace(self, group_interfaces=enabled)
+
+    def with_auto_refresh(self, enabled: bool) -> ViewConfig:
+        return replace(self, auto_refresh=enabled)
 
     def with_filters(
         self,
@@ -563,7 +568,7 @@ class PortInspector:
             result.append(
                 replace(
                     first,
-                    interface_count=len(members),
+                    interface_count=len(unique_addrs),
                     bound_addresses=tuple(unique_addrs),
                 )
             )

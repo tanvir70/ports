@@ -143,8 +143,18 @@ class TestPortInspectorSlice2(unittest.TestCase):
             cfg = store.load()
             self.assertEqual(tuple(cfg.visible_columns), DEFAULT_COLUMNS)
 
-            # Toggle protocol and cwd on, then persist
-            cfg = cfg.with_column_toggled("protocol", True).with_column_toggled("cwd", True)
+            # Toggle protocol and cwd on, plus group_interfaces and filters, then persist
+            cfg = (
+                cfg.with_column_toggled("protocol", True)
+                .with_column_toggled("cwd", True)
+                .with_group_interfaces(False)
+                .with_filters(
+                    protocol=Protocol.TCP,
+                    bind_scope=BindScope.LOOPBACK,
+                    attribution="attributed",
+                    connection_mode=ConnectionMode.ACTIVE,
+                )
+            )
             store.save(cfg)
 
             reloaded = store.load()
@@ -152,6 +162,11 @@ class TestPortInspectorSlice2(unittest.TestCase):
                 tuple(reloaded.visible_columns),
                 ("pid", "name", "port", "protocol", "cwd"),
             )
+            self.assertFalse(reloaded.group_interfaces)
+            self.assertEqual(reloaded.protocol_filter, Protocol.TCP)
+            self.assertEqual(reloaded.bind_scope_filter, BindScope.LOOPBACK)
+            self.assertEqual(reloaded.attribution_filter, "attributed")
+            self.assertEqual(reloaded.connection_mode, ConnectionMode.ACTIVE)
 
             # Show all preset and reset to default preset
             all_cfg = reloaded.with_all_columns()
@@ -292,7 +307,7 @@ class TestPortInspectorSlice5ServiceHintsUnitsAndGrouping(unittest.TestCase):
             ),
             "docker:9f8e7d6c5b4a",
         )
-        # User desktop session processes under /user.slice/ should not report user@ or org.gnome.Shell as a system daemon
+        # User desktop session processes under /user.slice/ should not report user@ or org.gnome.Shell as a Managed Unit
         self.assertEqual(
             extract_managed_unit(
                 "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-123.scope\n"
