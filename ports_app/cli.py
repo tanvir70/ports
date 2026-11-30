@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 from typing import List, Optional, Sequence
 
@@ -12,6 +11,7 @@ from ports_app.inspector import (
     ALL_COLUMNS,
     BindScope,
     BindingFilter,
+    ConnectionMode,
     DEFAULT_COLUMNS,
     PortBinding,
     PortInspector,
@@ -20,7 +20,6 @@ from ports_app.inspector import (
     ViewConfigStore,
 )
 from ports_app.linux_adapter import LinuxSystemAdapter
-
 
 _MAX_CLI_CELL_WIDTH = 72
 
@@ -62,14 +61,14 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ports",
         description=(
             "Ubuntu Port Inspector — Native GTK4/Libadwaita desktop application and CLI "
-            "showing open ports and the applications using them."
+            "showing open ports, active connections, and the applications or services using them."
         ),
     )
     parser.add_argument(
         "query",
         nargs="?",
         default="",
-        help="Optional filter query (port number, application name, PID, or directory)",
+        help="Optional filter query (port number, application name, service, PID, or directory)",
     )
     parser.add_argument(
         "--cli",
@@ -101,6 +100,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Save the selected --columns / --all-columns as the new default View Configuration",
     )
     parser.add_argument(
+        "--mode",
+        choices=["listening", "active", "all"],
+        default=None,
+        help="Connection Mode: listening (default), active (ESTABLISHED), or all",
+    )
+    parser.add_argument(
+        "--group-interfaces",
+        dest="group_interfaces",
+        action="store_true",
+        default=None,
+        help="Group multi-interface bindings sharing (PID, Name, Port) into one row",
+    )
+    parser.add_argument(
+        "--no-group-interfaces",
+        dest="group_interfaces",
+        action="store_false",
+        help="Show every individual interface binding as its own row",
+    )
+    parser.add_argument(
         "--tcp",
         action="store_true",
         help="Filter to TCP ports only",
@@ -122,6 +140,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PORT",
         default=None,
         help="Terminate the Owning Application holding PORT (SIGTERM, or SIGKILL with --force)",
+    )
+    parser.add_argument(
+        "--stop-unit",
+        type=str,
+        metavar="UNIT",
+        default=None,
+        help="Stop a Managed Unit (systemd service or docker:<id>)",
     )
     parser.add_argument(
         "--force",
@@ -157,6 +182,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     adapter = LinuxSystemAdapter()
     inspector = PortInspector(adapter)
 
+    if args.stop_unit:
+        outcome = inspector.stop_unit(args.stop_unit)
+        stream = sys.stdout if outcome.ok else sys.stderr
+        print(outcome.message, file=stream)
+        return 0 if outcome.ok else 1
+
     protocol_filter: Optional[Protocol] = None
     if args.tcp and not args.udp:
         protocol_filter = Protocol.TCP
@@ -177,6 +208,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         or bool(args.query)
         or bool(args.columns)
         or args.all_columns
+        or (args.mode is not None)
+        or (args.group_interfaces is not None)
         or args.tcp
         or args.udp
         or (args.scope is not None)
@@ -195,13 +228,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     bind_scope = scope_map[args.scope] if args.scope else None
 
+    mode_str = args.mode or config.connection_mode.value
+    conn_mode = ConnectionMode(mode_str)
+
     bindings = inspector.list_bindings(
         BindingFilter(
             query=args.query,
             protocol=protocol_filter,
             bind_scope=bind_scope,
+            connection_mode=conn_mode,
         )
     )
+
+    group_ifaces = (
+        config.group_interfaces
+        if args.group_interfaces is None
+        else args.group_interfaces
+    )
+    if group_ifaces:
+        bindings = inspector.group_bindings(bindings)
 
     try:
         if args.json:

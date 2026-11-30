@@ -10,6 +10,7 @@ from ports_app.inspector import (
     ALL_COLUMNS,
     BindScope,
     BindingFilter,
+    ConnectionMode,
     DEFAULT_COLUMNS,
     KillOutcome,
     PortInspector,
@@ -17,7 +18,10 @@ from ports_app.inspector import (
     Protocol,
     ViewConfig,
     ViewConfigStore,
+    extract_managed_unit,
+    resolve_service_hint,
 )
+from ports_app.linux_adapter import LinuxSystemAdapter
 
 
 @dataclass
@@ -25,7 +29,9 @@ class FakeSystemAdapter:
     socket_table: str
     processes: Dict[int, ProcessMeta] = field(default_factory=dict)
     killed: List[Tuple[int, int]] = field(default_factory=list)
+    stopped_units: List[str] = field(default_factory=list)
     kill_error: Optional[Exception] = None
+    current_user: str = "tanvirar"
 
     def read_socket_table(self) -> str:
         return self.socket_table
@@ -37,6 +43,14 @@ class FakeSystemAdapter:
         if self.kill_error is not None:
             raise self.kill_error
         self.killed.append((pid, sig))
+
+    def stop_managed_unit(self, unit: str) -> None:
+        if self.kill_error is not None:
+            raise self.kill_error
+        self.stopped_units.append(unit)
+
+    def get_current_user(self) -> str:
+        return self.current_user
 
 
 SAMPLE_SS_OUTPUT = """Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
@@ -76,10 +90,11 @@ class TestPortInspectorSlice1(unittest.TestCase):
         # Sorted by Port ascending: 53, 3000, 5353, 5432, 8080
         self.assertEqual([b.port for b in bindings], [53, 3000, 5353, 5432, 8080])
 
-        # Check unattributed system port 53 (%lo stripped from local_address, Loopback scope)
+        # Check unattributed system port 53 (%lo stripped from local_address, Loopback scope, Service Hint resolved)
         dns = bindings[0]
         self.assertIsNone(dns.pid)
-        self.assertEqual(dns.name, "System (sudo required)")
+        self.assertEqual(dns.service_hint, "DNS")
+        self.assertEqual(dns.name, "System • DNS (sudo required)")
         self.assertEqual(dns.local_address, "127.0.0.53")
         self.assertEqual(dns.interface, "lo")
         self.assertEqual(dns.bind_scope, BindScope.LOOPBACK)
@@ -249,6 +264,178 @@ udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*
             ("pid", "name", "port", "protocol", "local_address"),
         )
         self.assertEqual(len(expanded), 4)
+
+
+class TestPortInspectorSlice5ServiceHintsUnitsAndGrouping(unittest.TestCase):
+    def test_resolves_well_known_developer_and_system_service_hints(self) -> None:
+        self.assertEqual(resolve_service_hint(5432, Protocol.TCP), "PostgreSQL")
+        self.assertEqual(resolve_service_hint(11434, Protocol.TCP), "Ollama")
+        self.assertEqual(resolve_service_hint(27017, Protocol.TCP), "MongoDB")
+        self.assertEqual(resolve_service_hint(6379, Protocol.TCP), "Redis")
+        self.assertEqual(resolve_service_hint(53, Protocol.UDP), "DNS")
+        self.assertEqual(resolve_service_hint(631, Protocol.TCP), "CUPS")
+
+    def test_extracts_managed_systemd_service_and_docker_container_from_cgroup(self) -> None:
+        self.assertEqual(
+            extract_managed_unit("0::/system.slice/ollama.service\n"),
+            "ollama.service",
+        )
+        self.assertEqual(
+            extract_managed_unit(
+                "0::/system.slice/system-postgresql.slice/postgresql@16-main.service\n"
+            ),
+            "postgresql@16-main.service",
+        )
+        self.assertEqual(
+            extract_managed_unit(
+                "0::/system.slice/docker-9f8e7d6c5b4a3210fedcba9876543210.scope\n"
+            ),
+            "docker:9f8e7d6c5b4a",
+        )
+        # User desktop session processes under /user.slice/ should not report user@ or org.gnome.Shell as a system daemon
+        self.assertEqual(
+            extract_managed_unit(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-123.scope\n"
+            ),
+            "",
+        )
+        self.assertEqual(
+            extract_managed_unit(
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@ubuntu.service\n"
+            ),
+            "",
+        )
+
+    def test_groups_multi_interface_bindings_and_stops_managed_unit(self) -> None:
+        ss_text = """Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+udp UNCONN 0 0 10.44.66.78:3702 0.0.0.0:* users:(("python3",pid=45847,fd=10))
+udp UNCONN 0 0 172.17.0.1:3702 0.0.0.0:* users:(("python3",pid=45847,fd=16))
+udp UNCONN 0 0 239.255.255.250:3702 0.0.0.0:* users:(("python3",pid=45847,fd=8))
+tcp LISTEN 0 128 127.0.0.1:11434 0.0.0.0:*
+"""
+        adapter = FakeSystemAdapter(
+            socket_table=ss_text,
+            processes={
+                45847: ProcessMeta(
+                    cmdline="python3 /usr/bin/wsdd",
+                    cwd="/home/tanvirar",
+                    owner="tanvirar",
+                    managed_unit="wsdd.service",
+                )
+            },
+        )
+        inspector = PortInspector(adapter)
+        bindings = inspector.list_bindings()
+        self.assertEqual(len(bindings), 4)
+
+        grouped = inspector.group_bindings(bindings)
+        self.assertEqual(len(grouped), 2)
+
+        wsdd_group = grouped[0]
+        self.assertEqual(wsdd_group.port, 3702)
+        self.assertEqual(wsdd_group.interface_count, 3)
+        self.assertEqual(
+            wsdd_group.bound_addresses,
+            ("10.44.66.78", "172.17.0.1", "239.255.255.250"),
+        )
+        self.assertEqual(wsdd_group.managed_unit, "wsdd.service")
+
+        ollama_binding = grouped[1]
+        self.assertEqual(ollama_binding.port, 11434)
+        self.assertEqual(ollama_binding.name, "System • Ollama (sudo required)")
+
+        stop_res = inspector.stop_unit("wsdd.service")
+        self.assertTrue(stop_res.ok)
+        self.assertEqual(adapter.stopped_units, ["wsdd.service"])
+
+
+class TestPortInspectorSlice6ActiveConnectionsAndPolkit(unittest.TestCase):
+    def test_filters_listening_vs_active_connections_and_elevated_owners(self) -> None:
+        mixed_ss = """Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+tcp LISTEN 0 128 127.0.0.1:11434 0.0.0.0:* users:(("ollama",pid=950,fd=3))
+tcp ESTAB 0 0 127.0.0.1:52100 127.0.0.1:11434 users:(("python3",pid=48100,fd=7))
+tcp TIME-WAIT 0 0 127.0.0.1:39978 127.0.0.1:11434
+udp UNCONN 0 0 10.44.66.78:39391 104.18.41.41:443 users:(("brave",pid=44629,fd=55))
+"""
+        adapter = FakeSystemAdapter(
+            socket_table=mixed_ss,
+            current_user="tanvirar",
+            processes={
+                950: ProcessMeta(
+                    cmdline="/usr/local/bin/ollama serve",
+                    cwd="/usr/share/ollama",
+                    owner="ollama",
+                    managed_unit="ollama.service",
+                ),
+                48100: ProcessMeta(
+                    cmdline="python3 chat_client.py",
+                    cwd="/home/tanvirar/ai",
+                    owner="tanvirar",
+                ),
+            },
+        )
+        inspector = PortInspector(adapter)
+
+        # Default mode is LISTENING (excludes ESTAB, TIME-WAIT, and connected UDP peers)
+        listening = inspector.list_bindings()
+        self.assertEqual([b.port for b in listening], [11434])
+
+        # ACTIVE mode returns ESTAB sockets and connected UDP peers with Peer Endpoint
+        active = inspector.list_bindings(
+            BindingFilter(connection_mode=ConnectionMode.ACTIVE)
+        )
+        self.assertEqual([b.port for b in active], [39391, 52100])
+        self.assertEqual(active[1].peer_endpoint, "127.0.0.1:11434")
+
+        # ALL mode returns all 4 sockets (including TIME-WAIT)
+        both = inspector.list_bindings(
+            BindingFilter(connection_mode=ConnectionMode.ALL)
+        )
+        self.assertEqual([b.port for b in both], [11434, 39391, 39978, 52100])
+
+        # Even when elevated (ollama has PID 950), "My Processes" (attributed) only includes current_user ("tanvirar")
+        my_procs = inspector.list_bindings(
+            BindingFilter(
+                connection_mode=ConnectionMode.ALL,
+                attribution="attributed",
+            )
+        )
+        self.assertEqual([b.port for b in my_procs], [39391, 52100])
+
+        system_procs = inspector.list_bindings(
+            BindingFilter(
+                connection_mode=ConnectionMode.ALL,
+                attribution="unattributed",
+            )
+        )
+        self.assertEqual([b.port for b in system_procs], [11434, 39978])
+
+    def test_linux_adapter_hydrates_elevated_polkit_json_snapshot(self) -> None:
+        import json
+
+        adapter = LinuxSystemAdapter()
+        payload = json.dumps(
+            {
+                "socket_table": 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\ntcp LISTEN 0 128 127.0.0.1:11434 0.0.0.0:* users:(("ollama",pid=950,fd=3))\n',
+                "processes": {
+                    "950": {
+                        "cmdline": "/usr/bin/ollama serve",
+                        "cwd": "/var/lib/ollama",
+                        "owner": "ollama",
+                        "cgroup": "0::/system.slice/ollama.service\n",
+                    }
+                },
+            }
+        )
+        adapter.load_elevated_snapshot_json(payload)
+        self.assertTrue(adapter.elevated)
+        meta = adapter.read_process_meta(950)
+        self.assertIsNotNone(meta)
+        assert meta is not None
+        self.assertEqual(meta.cmdline, "/usr/bin/ollama serve")
+        self.assertEqual(meta.cwd, "/var/lib/ollama")
+        self.assertEqual(meta.owner, "ollama")
+        self.assertEqual(meta.managed_unit, "ollama.service")
 
 
 if __name__ == "__main__":
