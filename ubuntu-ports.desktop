@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ubuntu Port Inspector
+GenericName=Port & Application Monitor
+Comment=Inspect open TCP/UDP ports and the applications using them
+Exec=/home/tanvirar/IdeaProjects/ports/ports
+Icon=network-workgroup
+Terminal=false
+Categories=System;Monitor;Network;Development;
+Keywords=ports;network;socket;pid;process;ss;listen;
+StartupNotify=true
