@@ -88,6 +88,9 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         self._selected_binding: Optional[PortBinding] = None
         self._column_check_buttons: Dict[str, Gtk.CheckButton] = {}
         self._updating_checks = False
+        self._updating_filters = False
+        self._sort_column: str = "port"
+        self._sort_ascending: bool = True
         self._timer_id: Optional[int] = None
 
         self._install_css()
@@ -175,24 +178,26 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         self._protocol_dropdown = Gtk.DropDown.new_from_strings(
             ["All Protocols", "TCP Only", "UDP Only"]
         )
-        self._protocol_dropdown.connect(
-            "notify::selected", lambda *_: self.refresh_bindings()
-        )
-        filter_bar.append(self._protocol_dropdown)
-
         self._scope_dropdown = Gtk.DropDown.new_from_strings(
             ["All Scopes", "Loopback", "Wildcard", "Interface", "Multicast"]
         )
-        self._scope_dropdown.connect(
-            "notify::selected", lambda *_: self.refresh_bindings()
-        )
-        filter_bar.append(self._scope_dropdown)
-
         self._attribution_dropdown = Gtk.DropDown.new_from_strings(
             ["All Ports", "My Processes", "System (Unattributed)"]
         )
+        self._restore_filter_dropdowns()
+
+        self._protocol_dropdown.connect(
+            "notify::selected", self._on_filter_dropdown_changed
+        )
+        filter_bar.append(self._protocol_dropdown)
+
+        self._scope_dropdown.connect(
+            "notify::selected", self._on_filter_dropdown_changed
+        )
+        filter_bar.append(self._scope_dropdown)
+
         self._attribution_dropdown.connect(
-            "notify::selected", lambda *_: self.refresh_bindings()
+            "notify::selected", self._on_filter_dropdown_changed
         )
         filter_bar.append(self._attribution_dropdown)
 
@@ -331,9 +336,48 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             visible_columns=self._view_config.visible_columns,
             auto_refresh=switch.get_active(),
             refresh_interval_sec=self._view_config.refresh_interval_sec,
+            protocol_filter=self._view_config.protocol_filter,
+            bind_scope_filter=self._view_config.bind_scope_filter,
+            attribution_filter=self._view_config.attribution_filter,
         )
         self._config_store.save(self._view_config)
         self._sync_timer()
+
+    def _restore_filter_dropdowns(self) -> None:
+        self._updating_filters = True
+        try:
+            proto_map = {None: 0, Protocol.TCP: 1, Protocol.UDP: 2}
+            self._protocol_dropdown.set_selected(
+                proto_map.get(self._view_config.protocol_filter, 0)
+            )
+            scope_map = {
+                None: 0,
+                BindScope.LOOPBACK: 1,
+                BindScope.WILDCARD: 2,
+                BindScope.INTERFACE: 3,
+                BindScope.MULTICAST: 4,
+            }
+            self._scope_dropdown.set_selected(
+                scope_map.get(self._view_config.bind_scope_filter, 0)
+            )
+            attr_map = {"all": 0, "attributed": 1, "unattributed": 2}
+            self._attribution_dropdown.set_selected(
+                attr_map.get(self._view_config.attribution_filter, 0)
+            )
+        finally:
+            self._updating_filters = False
+
+    def _on_filter_dropdown_changed(self, *_: object) -> None:
+        if self._updating_filters:
+            return
+        filt = self._current_filter()
+        self._view_config = self._view_config.with_filters(
+            protocol=filt.protocol,
+            bind_scope=filt.bind_scope,
+            attribution=filt.attribution,
+        )
+        self._config_store.save(self._view_config)
+        self.refresh_bindings()
 
     def _sync_timer(self) -> None:
         if self._timer_id is not None:
@@ -384,24 +428,40 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             attribution=attribution,
         )
 
+    def _sort_bindings(self, bindings: List[PortBinding]) -> List[PortBinding]:
+        def sort_key(b: PortBinding) -> object:
+            if self._sort_column == "port":
+                return (b.port, b.protocol.value, b.pid or 0)
+            if self._sort_column == "pid":
+                return (b.pid if b.pid is not None else -1, b.port)
+            return (format_binding_field(b, self._sort_column).lower(), b.port)
+
+        return sorted(bindings, key=sort_key, reverse=not self._sort_ascending)
+
+    def _on_header_sort_clicked(self, _btn: Gtk.Button, col_key: str) -> None:
+        if self._sort_column == col_key:
+            self._sort_ascending = not self._sort_ascending
+        else:
+            self._sort_column = col_key
+            self._sort_ascending = True
+        self._bindings = self._sort_bindings(self._bindings)
+        self._rebuild_table()
+
     def refresh_bindings(self) -> None:
         all_bindings = self._inspector.list_bindings()
         filtered = self._inspector.list_bindings(self._current_filter())
-        visible = self._inspector.collapse_for_columns(
-            filtered, self._view_config.visible_columns
-        )
-        self._bindings = visible
+        self._bindings = self._sort_bindings(filtered)
 
         cols_summary = ", ".join(
             dict(ALL_COLUMNS)[k] for k in self._view_config.visible_columns
         )
         self._title_widget.set_subtitle(
-            f"Showing {len(visible)} open port rows ({len(all_bindings)} total sockets)  •  Columns: {cols_summary}"
+            f"Showing {len(filtered)} of {len(all_bindings)} Port Bindings  •  Columns: {cols_summary}"
         )
         self._rebuild_table()
 
     def _rebuild_table(self) -> None:
-        # Rebuild column headers
+        # Rebuild sortable column headers
         while (child := self._header_row_box.get_first_child()) is not None:
             self._header_row_box.remove(child)
 
@@ -409,18 +469,17 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         visible_cols = self._view_config.visible_columns
 
         for col_key in visible_cols:
-            lbl = Gtk.Label(label=col_labels.get(col_key, col_key))
-            lbl.set_xalign(0.0)
-            width = _COLUMN_WIDTH_CHARS.get(col_key, 14)
-            lbl.set_width_chars(width)
-            if col_key in ("name", "cmdline", "cwd"):
-                lbl.set_hexpand(True)
-            self._header_row_box.append(lbl)
+            base_label = col_labels.get(col_key, col_key)
+            if col_key == self._sort_column:
+                arrow = " ↑" if self._sort_ascending else " ↓"
+                base_label = f"{base_label}{arrow}"
 
-        action_hdr = Gtk.Label(label="Action")
-        action_hdr.set_xalign(1.0)
-        action_hdr.set_width_chars(10)
-        self._header_row_box.append(action_hdr)
+            hdr_btn = Gtk.Button(label=base_label)
+            hdr_btn.add_css_class("flat")
+            hdr_btn.connect("clicked", self._on_header_sort_clicked, col_key)
+            if col_key in ("name", "cmdline", "cwd"):
+                hdr_btn.set_hexpand(True)
+            self._header_row_box.append(hdr_btn)
 
         # Preserve previous selection key if possible
         prev_key = None
@@ -473,20 +532,6 @@ class PortInspectorWindow(Adw.ApplicationWindow):
                     cell.set_hexpand(True)
 
                 row_box.append(cell)
-
-            stop_btn = Gtk.Button(label="Stop")
-            stop_btn.set_valign(Gtk.Align.CENTER)
-            stop_btn.set_sensitive(not binding.is_unattributed)
-            if binding.is_unattributed:
-                stop_btn.set_tooltip_text(
-                    "Click 'Unlock System Ports' in the header bar to stop root/system ports"
-                )
-            else:
-                stop_btn.set_tooltip_text(
-                    f"Send SIGTERM to {binding.name} (PID {binding.pid}) on port {binding.port}"
-                )
-            stop_btn.connect("clicked", self._on_row_stop_clicked, binding)
-            row_box.append(stop_btn)
 
             list_row.set_child(row_box)
             self._list_box.append(list_row)
@@ -565,17 +610,34 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             clipboard.set(summary)
             self._show_toast(f"Copied Port {b.port} ({b.name}) details to clipboard")
 
-    def _on_row_stop_clicked(self, _btn: Gtk.Button, binding: PortBinding) -> None:
-        if binding.pid is None:
-            return
-        outcome = self._inspector.kill_pid(binding.pid, force=False)
-        self._show_toast(outcome.message)
-        self.refresh_bindings()
-
     def _on_kill_clicked(self, force: bool) -> None:
         if self._selected_binding is None or self._selected_binding.pid is None:
             return
-        outcome = self._inspector.kill_pid(self._selected_binding.pid, force=force)
+        b = self._selected_binding
+        sig_name = "SIGKILL (Force Kill)" if force else "SIGTERM (Graceful Stop)"
+        dialog = Adw.AlertDialog.new(
+            f"Stop {b.name} (PID {b.pid})?",
+            f"This will send {sig_name} to {b.name} (PID {b.pid}) holding port {b.port}/{b.protocol.value}.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("confirm", "Force Kill" if force else "Stop Application")
+        dialog.set_response_appearance(
+            "confirm",
+            Adw.ResponseAppearance.DESTRUCTIVE
+            if force
+            else Adw.ResponseAppearance.SUGGESTED,
+        )
+        dialog.set_default_response("confirm")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_kill_dialog_response, b.pid, force)
+        dialog.present(self)
+
+    def _on_kill_dialog_response(
+        self, _dialog: Adw.AlertDialog, response: str, pid: int, force: bool
+    ) -> None:
+        if response != "confirm":
+            return
+        outcome = self._inspector.kill_pid(pid, force=force)
         self._show_toast(outcome.message)
         self.refresh_bindings()
 

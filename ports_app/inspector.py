@@ -128,12 +128,17 @@ class ViewConfig:
     visible_columns: Tuple[str, ...] = DEFAULT_COLUMNS
     auto_refresh: bool = True
     refresh_interval_sec: int = 3
+    protocol_filter: Optional[Protocol] = None
+    bind_scope_filter: Optional[BindScope] = None
+    attribution_filter: str = "all"
 
     def __post_init__(self) -> None:
         cleaned = tuple(c for c in self.visible_columns if c in VALID_COLUMN_KEYS)
         if not cleaned:
             cleaned = DEFAULT_COLUMNS
         object.__setattr__(self, "visible_columns", cleaned)
+        if self.attribution_filter not in ("all", "attributed", "unattributed"):
+            object.__setattr__(self, "attribution_filter", "all")
 
     def with_column_toggled(self, column_key: str, enabled: bool) -> ViewConfig:
         if column_key not in VALID_COLUMN_KEYS:
@@ -150,6 +155,9 @@ class ViewConfig:
             visible_columns=ordered,
             auto_refresh=self.auto_refresh,
             refresh_interval_sec=self.refresh_interval_sec,
+            protocol_filter=self.protocol_filter,
+            bind_scope_filter=self.bind_scope_filter,
+            attribution_filter=self.attribution_filter,
         )
 
     def with_all_columns(self) -> ViewConfig:
@@ -157,6 +165,9 @@ class ViewConfig:
             visible_columns=VALID_COLUMN_KEYS,
             auto_refresh=self.auto_refresh,
             refresh_interval_sec=self.refresh_interval_sec,
+            protocol_filter=self.protocol_filter,
+            bind_scope_filter=self.bind_scope_filter,
+            attribution_filter=self.attribution_filter,
         )
 
     def with_default_columns(self) -> ViewConfig:
@@ -164,6 +175,24 @@ class ViewConfig:
             visible_columns=DEFAULT_COLUMNS,
             auto_refresh=self.auto_refresh,
             refresh_interval_sec=self.refresh_interval_sec,
+            protocol_filter=self.protocol_filter,
+            bind_scope_filter=self.bind_scope_filter,
+            attribution_filter=self.attribution_filter,
+        )
+
+    def with_filters(
+        self,
+        protocol: Optional[Protocol],
+        bind_scope: Optional[BindScope],
+        attribution: str,
+    ) -> ViewConfig:
+        return ViewConfig(
+            visible_columns=self.visible_columns,
+            auto_refresh=self.auto_refresh,
+            refresh_interval_sec=self.refresh_interval_sec,
+            protocol_filter=protocol,
+            bind_scope_filter=bind_scope,
+            attribution_filter=attribution,
         )
 
 
@@ -183,10 +212,22 @@ class ViewConfigStore:
             cols = tuple(data.get("visible_columns", DEFAULT_COLUMNS))
             auto_refresh = bool(data.get("auto_refresh", True))
             interval = int(data.get("refresh_interval_sec", 3))
+            raw_proto = data.get("protocol_filter")
+            proto = Protocol(raw_proto) if raw_proto in ("TCP", "UDP") else None
+            raw_scope = data.get("bind_scope_filter")
+            scope = (
+                BindScope(raw_scope)
+                if raw_scope in ("Loopback", "Wildcard", "Interface", "Multicast")
+                else None
+            )
+            attribution = str(data.get("attribution_filter", "all"))
             return ViewConfig(
                 visible_columns=cols,
                 auto_refresh=auto_refresh,
                 refresh_interval_sec=max(1, interval),
+                protocol_filter=proto,
+                bind_scope_filter=scope,
+                attribution_filter=attribution,
             )
         except Exception:
             return ViewConfig()
@@ -197,6 +238,11 @@ class ViewConfigStore:
             "visible_columns": list(config.visible_columns),
             "auto_refresh": config.auto_refresh,
             "refresh_interval_sec": config.refresh_interval_sec,
+            "protocol_filter": config.protocol_filter.value if config.protocol_filter else None,
+            "bind_scope_filter": (
+                config.bind_scope_filter.value if config.bind_scope_filter else None
+            ),
+            "attribution_filter": config.attribution_filter,
         }
         self._path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -298,10 +344,10 @@ class PortInspector:
             if len(parts) < 5:
                 continue
 
-            netid = parts[0].upper()
-            if netid not in ("TCP", "UDP"):
+            raw_protocol = parts[0].upper()
+            if raw_protocol not in ("TCP", "UDP"):
                 continue
-            protocol = Protocol(netid)
+            protocol = Protocol(raw_protocol)
             state = parts[1]
             local_token = parts[4]
             process_col = parts[6] if len(parts) >= 7 else ""
@@ -439,27 +485,18 @@ class PortInspector:
                     "Use elevated privileges (pkexec/sudo) to inspect or stop it."
                 ),
             )
-        sig = signal.SIGKILL if force else signal.SIGTERM
         sig_label = "SIGKILL" if force else "SIGTERM"
         stopped: List[int] = []
         for pid in target_pids:
-            try:
-                self._adapter.terminate_process(pid, int(sig))
-                stopped.append(pid)
-            except PermissionError as exc:
+            single = self.kill_pid(pid, force=force)
+            if not single.ok:
                 return KillOutcome(
                     ok=False,
-                    status="permission_denied",
-                    message=f"Permission denied stopping PID {pid} on port {port}: {exc}",
+                    status=single.status,
+                    message=f"{single.message} (on port {port})",
                     pids=tuple(stopped),
                 )
-            except Exception as exc:
-                return KillOutcome(
-                    ok=False,
-                    status="error",
-                    message=f"Failed stopping PID {pid} on port {port}: {exc}",
-                    pids=tuple(stopped),
-                )
+            stopped.append(pid)
         return KillOutcome(
             ok=True,
             status="terminated",

@@ -37,9 +37,8 @@ def format_table(
     columns: Sequence[str] = DEFAULT_COLUMNS,
 ) -> str:
     active_cols = tuple(c for c in columns if c in VALID_COLUMN_KEYS) or DEFAULT_COLUMNS
-    visible_bindings = inspector.collapse_for_columns(bindings, active_cols)
     headers = dict(ALL_COLUMNS)
-    raw_rows = inspector.project_rows(visible_bindings, active_cols)
+    raw_rows = inspector.project_rows(bindings, active_cols)
     rows = [
         {col: _truncate_cell(row[col]) for col in active_cols}
         for row in raw_rows
@@ -158,9 +157,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     adapter = LinuxSystemAdapter()
     inspector = PortInspector(adapter)
 
+    protocol_filter: Optional[Protocol] = None
+    if args.tcp and not args.udp:
+        protocol_filter = Protocol.TCP
+    elif args.udp and not args.tcp:
+        protocol_filter = Protocol.UDP
+
     if args.kill is not None:
-        proto = Protocol.TCP if args.tcp else (Protocol.UDP if args.udp else None)
-        outcome = inspector.kill_by_port(args.kill, protocol=proto, force=args.force)
+        outcome = inspector.kill_by_port(
+            args.kill, protocol=protocol_filter, force=args.force
+        )
         stream = sys.stdout if outcome.ok else sys.stderr
         print(outcome.message, file=stream)
         return 0 if outcome.ok else 1
@@ -180,12 +186,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         from ports_app.gui import run_gui
 
         return run_gui()
-
-    protocol_filter: Optional[Protocol] = None
-    if args.tcp and not args.udp:
-        protocol_filter = Protocol.TCP
-    elif args.udp and not args.tcp:
-        protocol_filter = Protocol.UDP
 
     scope_map = {
         "loopback": BindScope.LOOPBACK,
