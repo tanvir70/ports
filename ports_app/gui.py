@@ -1,4 +1,4 @@
-"""Native Ubuntu 26.04 GTK 4 (`Gtk.ColumnView`) + Libadwaita desktop application for Ubuntu Port Inspector."""
+"""Minimalist single-window Ubuntu 26.04 GTK 4 (`Gtk.ColumnView`) + Libadwaita desktop application."""
 
 from __future__ import annotations
 
@@ -29,37 +29,52 @@ _APP_CSS = """
 .port-badge {
     font-family: monospace;
     font-weight: 700;
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 6px;
-    background: alpha(@accent_bg_color, 0.16);
+    background: alpha(@accent_bg_color, 0.14);
     color: @accent_color;
 }
 .pid-cell {
     font-family: monospace;
+    opacity: 0.85;
 }
-.detail-card {
-    padding: 14px 18px;
-    border-top: 1px solid alpha(@borders, 0.7);
-    background: alpha(@card_bg_color, 0.9);
+.count-pill {
+    font-family: monospace;
+    font-size: 0.85em;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: alpha(@view_fg_color, 0.08);
+}
+.bottom-strip {
+    padding: 8px 14px;
+    border-top: 1px solid alpha(@borders, 0.55);
+    background: alpha(@headerbar_bg_color, 0.65);
+}
+.drawer-strip {
+    padding: 10px 16px;
+    border-top: 1px solid alpha(@borders, 0.35);
+    background: alpha(@card_bg_color, 0.55);
 }
 .mono-value {
     font-family: monospace;
+    font-size: 0.92em;
 }
 """
 
 _COLUMN_FIXED_WIDTHS: Dict[str, int] = {
-    "pid": 95,
-    "name": 240,
+    "pid": 96,
+    "name": 260,
     "port": 100,
-    "protocol": 95,
+    "protocol": 90,
     "local_address": 175,
-    "bind_scope": 120,
-    "state": 105,
+    "bind_scope": 115,
+    "state": 100,
     "peer_endpoint": 175,
-    "managed_unit": 190,
+    "managed_unit": 185,
     "cmdline": 300,
     "cwd": 240,
-    "owner": 110,
+    "owner": 105,
 }
 
 
@@ -93,6 +108,8 @@ def _compare_row_items(
 
 
 class PortInspectorWindow(Adw.ApplicationWindow):
+    """Minimalist single-window port inspector with inline actions and zero modal popups."""
+
     def __init__(
         self,
         app: Adw.Application,
@@ -100,8 +117,8 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         adapter: LinuxSystemAdapter,
         config_store: ViewConfigStore,
     ) -> None:
-        super().__init__(application=app, title="Ubuntu Port Inspector")
-        self.set_default_size(1060, 700)
+        super().__init__(application=app, title="Ports")
+        self.set_default_size(860, 600)
 
         self._inspector = inspector
         self._adapter = adapter
@@ -111,6 +128,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         self._bindings: List[PortBinding] = []
         self._selected_binding: Optional[PortBinding] = None
         self._column_check_buttons: Dict[str, Gtk.CheckButton] = {}
+        self._mode_buttons: Dict[ConnectionMode, Gtk.ToggleButton] = {}
         self._updating_checks = False
         self._updating_filters = False
         self._timer_id: Optional[int] = None
@@ -139,6 +157,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             ("<Control>f", lambda *_: (self._search_entry.grab_focus(), True)[1]),
             ("<Control>r", lambda *_: (self._on_manual_refresh_clicked(), True)[1]),
             ("F5", lambda *_: (self._on_manual_refresh_clicked(), True)[1]),
+            ("Escape", lambda *_: (self._cancel_inline_confirm(), True)[1]),
         ]
         for trigger_str, callback in shortcuts:
             trigger = Gtk.ShortcutTrigger.parse_string(trigger_str)
@@ -166,7 +185,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             self._on_copy_clicked()
             return True
         if keyval == Gdk.KEY_Delete and not self._search_entry.has_focus():
-            self._on_kill_clicked(force=False)
+            self._show_inline_confirm()
             return True
         return False
 
@@ -177,103 +196,67 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._toast_overlay.set_child(root_box)
 
-        # Header Bar
+        # Single Minimalist Header Bar
         header = Adw.HeaderBar()
-        self._title_widget = Adw.WindowTitle(
-            title="Ubuntu Port Inspector",
-            subtitle="Loading Port Bindings…",
+
+        # Left: Linked mode pills (Listening | Active | All) + count badge
+        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        mode_box.add_css_class("linked")
+        first_btn: Optional[Gtk.ToggleButton] = None
+        for mode, label in (
+            (ConnectionMode.LISTENING, "Listening"),
+            (ConnectionMode.ACTIVE, "Active"),
+            (ConnectionMode.ALL, "All"),
+        ):
+            btn = Gtk.ToggleButton(label=label)
+            if first_btn is not None:
+                btn.set_group(first_btn)
+            else:
+                first_btn = btn
+            btn.set_active(self._view_config.connection_mode == mode)
+            btn.connect("toggled", self._on_mode_pill_toggled, mode)
+            self._mode_buttons[mode] = btn
+            mode_box.append(btn)
+        header.pack_start(mode_box)
+
+        self._count_label = Gtk.Label(label="0")
+        self._count_label.add_css_class("count-pill")
+        self._count_label.set_margin_start(6)
+        self._count_label.set_tooltip_text("Visible / Total Port Bindings")
+        header.pack_start(self._count_label)
+
+        # Center: Inline SearchEntry inside HeaderBar
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_width_chars(28)
+        self._search_entry.set_max_width_chars(42)
+        self._search_entry.set_placeholder_text("Search port, app, PID… (Ctrl+F)")
+        self._search_entry.connect("search-changed", lambda *_: self.refresh_bindings())
+        header.set_title_widget(self._search_entry)
+
+        # Right: View popover button + Polkit unlock icon + Refresh icon
+        self._view_menu_btn = Gtk.MenuButton()
+        self._view_menu_btn.set_icon_name("view-columns-symbolic")
+        self._view_menu_btn.set_tooltip_text(
+            "Configure columns (default: PID, Name, Port), filters, and grouping"
         )
-        header.set_title_widget(self._title_widget)
+        self._view_menu_btn.set_popover(self._build_view_popover())
+        header.pack_end(self._view_menu_btn)
 
-        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
-        refresh_btn.set_tooltip_text("Refresh open ports now (Ctrl+R / F5)")
-        refresh_btn.connect("clicked", lambda *_: self._on_manual_refresh_clicked())
-        header.pack_start(refresh_btn)
-
-        auto_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        auto_box.set_margin_start(6)
-        auto_lbl = Gtk.Label(label="Auto")
-        auto_lbl.add_css_class("dim-label")
-        self._auto_switch = Gtk.Switch()
-        self._auto_switch.set_active(self._view_config.auto_refresh)
-        self._auto_switch.set_tooltip_text("Automatically refresh every 3 seconds")
-        self._auto_switch.connect("notify::active", self._on_auto_refresh_toggled)
-        auto_box.append(auto_lbl)
-        auto_box.append(self._auto_switch)
-        header.pack_start(auto_box)
-
-        group_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        group_box.set_margin_start(8)
-        group_lbl = Gtk.Label(label="Group Interfaces")
-        group_lbl.add_css_class("dim-label")
-        self._group_switch = Gtk.Switch()
-        self._group_switch.set_active(self._view_config.group_interfaces)
-        self._group_switch.set_tooltip_text(
-            "Group multi-interface bindings sharing (PID, Name, Port) into one row"
-        )
-        self._group_switch.connect("notify::active", self._on_group_switch_toggled)
-        group_box.append(group_lbl)
-        group_box.append(self._group_switch)
-        header.pack_start(group_box)
-
-        self._columns_menu_btn = Gtk.MenuButton(label="Columns & View")
-        self._columns_menu_btn.set_icon_name("view-columns-symbolic")
-        self._columns_menu_btn.set_tooltip_text(
-            "Configure visible columns (default: PID, Name, Port) and interface grouping"
-        )
-        self._columns_menu_btn.set_popover(self._build_columns_popover())
-        header.pack_end(self._columns_menu_btn)
-
-        self._elevate_btn = Gtk.Button(label="Unlock System Ports")
+        self._elevate_btn = Gtk.Button(icon_name="changes-prevent-symbolic")
         self._elevate_btn.set_tooltip_text(
-            "Run privileged snapshot via Polkit (pkexec) to reveal PID, Name, and Directory for system ports"
+            "Unlock System Ports via Polkit (pkexec) to reveal root PIDs"
         )
         self._elevate_btn.connect("clicked", self._on_elevate_clicked)
         header.pack_end(self._elevate_btn)
 
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+        refresh_btn.set_tooltip_text("Refresh now (Ctrl+R / F5)")
+        refresh_btn.connect("clicked", lambda *_: self._on_manual_refresh_clicked())
+        header.pack_end(refresh_btn)
+
         root_box.append(header)
 
-        # Filter & Search Bar
-        filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        filter_bar.set_margin_top(10)
-        filter_bar.set_margin_bottom(10)
-        filter_bar.set_margin_start(14)
-        filter_bar.set_margin_end(14)
-
-        self._search_entry = Gtk.SearchEntry()
-        self._search_entry.set_hexpand(True)
-        self._search_entry.set_placeholder_text(
-            "Filter by Port (5432, 11434), Application (python3, ollama), Service, PID, or Directory… (Ctrl+F)"
-        )
-        self._search_entry.connect("search-changed", lambda *_: self.refresh_bindings())
-        filter_bar.append(self._search_entry)
-
-        self._mode_dropdown = Gtk.DropDown.new_from_strings(
-            ["Listening Ports", "Active Connections", "All Sockets"]
-        )
-        self._protocol_dropdown = Gtk.DropDown.new_from_strings(
-            ["All Protocols", "TCP Only", "UDP Only"]
-        )
-        self._scope_dropdown = Gtk.DropDown.new_from_strings(
-            ["All Scopes", "Loopback", "Wildcard", "Interface", "Multicast"]
-        )
-        self._attribution_dropdown = Gtk.DropDown.new_from_strings(
-            ["All Ports", "My Processes", "System"]
-        )
-        self._restore_filter_dropdowns()
-
-        for dd in (
-            self._mode_dropdown,
-            self._protocol_dropdown,
-            self._scope_dropdown,
-            self._attribution_dropdown,
-        ):
-            dd.connect("notify::selected", self._on_filter_dropdown_changed)
-            filter_bar.append(dd)
-
-        root_box.append(filter_bar)
-
-        # Resizable GTK 4 ColumnView inside a ScrolledWindow
+        # Main Minimalist Table Canvas (Gtk.ColumnView)
         scroller = Gtk.ScrolledWindow()
         scroller.set_vexpand(True)
         scroller.set_hexpand(True)
@@ -285,135 +268,244 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         self._selection.connect("notify::selected-item", self._on_selection_changed)
 
         self._column_view = Gtk.ColumnView.new(self._selection)
-        self._column_view.set_show_row_separators(True)
+        self._column_view.set_show_row_separators(False)
         self._column_view.set_show_column_separators(False)
         self._sort_model.set_sorter(self._column_view.get_sorter())
 
         scroller.set_child(self._column_view)
         root_box.append(scroller)
 
-        # Bottom Detail Inspector Card
-        self._detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self._detail_box.add_css_class("detail-card")
-
-        top_detail_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._detail_title = Gtk.Label(
-            label="Select any Port Binding row above to inspect full details, open in browser/folder, or stop."
+        # Collapsible Inline Detail Drawer (hidden by default for minimalism, expands inside same window)
+        self._details_revealer = Gtk.Revealer()
+        self._details_revealer.set_transition_type(
+            Gtk.RevealerTransitionType.SLIDE_UP
         )
-        self._detail_title.set_xalign(0.0)
-        self._detail_title.set_hexpand(True)
-        self._detail_title.set_ellipsize(Pango.EllipsizeMode.END)
-        top_detail_row.append(self._detail_title)
+        self._details_revealer.set_reveal_child(False)
 
-        self._browser_btn = Gtk.Button(label="Open in Browser")
-        self._browser_btn.set_tooltip_text("Open http://localhost:<port> in your web browser")
-        self._browser_btn.set_sensitive(False)
-        self._browser_btn.connect("clicked", self._on_open_browser_clicked)
-        top_detail_row.append(self._browser_btn)
-
-        self._folder_btn = Gtk.Button(label="Open Folder")
-        self._folder_btn.set_tooltip_text("Open the process's working directory in Ubuntu Files")
-        self._folder_btn.set_sensitive(False)
-        self._folder_btn.connect("clicked", self._on_open_folder_clicked)
-        top_detail_row.append(self._folder_btn)
-
-        self._copy_btn = Gtk.Button(label="Copy Details")
-        self._copy_btn.set_tooltip_text("Copy Port Binding details to clipboard (Ctrl+C)")
-        self._copy_btn.set_sensitive(False)
-        self._copy_btn.connect("clicked", self._on_copy_clicked)
-        top_detail_row.append(self._copy_btn)
-
-        self._unit_btn = Gtk.Button(label="Stop Service")
-        self._unit_btn.set_tooltip_text("Stop the supervising systemd service or Docker container")
-        self._unit_btn.set_visible(False)
-        self._unit_btn.connect("clicked", self._on_stop_unit_clicked)
-        top_detail_row.append(self._unit_btn)
-
-        self._term_btn = Gtk.Button(label="Stop (SIGTERM)")
-        self._term_btn.add_css_class("suggested-action")
-        self._term_btn.set_tooltip_text("Gracefully terminate the process (Delete)")
-        self._term_btn.set_sensitive(False)
-        self._term_btn.connect("clicked", lambda *_: self._on_kill_clicked(force=False))
-        top_detail_row.append(self._term_btn)
-
-        self._kill_btn = Gtk.Button(label="Force Kill (SIGKILL)")
-        self._kill_btn.add_css_class("destructive-action")
-        self._kill_btn.set_sensitive(False)
-        self._kill_btn.connect("clicked", lambda *_: self._on_kill_clicked(force=True))
-        top_detail_row.append(self._kill_btn)
-
-        self._detail_box.append(top_detail_row)
-
+        drawer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        drawer_box.add_css_class("drawer-strip")
         self._detail_meta = Gtk.Label(label="")
         self._detail_meta.set_xalign(0.0)
         self._detail_meta.set_selectable(True)
         self._detail_meta.set_wrap(True)
         self._detail_meta.add_css_class("mono-value")
         self._detail_meta.add_css_class("dim-label")
-        self._detail_box.append(self._detail_meta)
+        drawer_box.append(self._detail_meta)
+        self._details_revealer.set_child(drawer_box)
+        root_box.append(self._details_revealer)
 
-        root_box.append(self._detail_box)
+        # Slim 1-Line Single-Window Bottom Action Bar
+        bottom_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bottom_bar.add_css_class("bottom-strip")
+
+        self._detail_title = Gtk.Label(label="Select a port to inspect")
+        self._detail_title.set_xalign(0.0)
+        self._detail_title.set_hexpand(True)
+        self._detail_title.set_ellipsize(Pango.EllipsizeMode.END)
+        bottom_bar.append(self._detail_title)
+
+        # Action Stack inside the bottom bar: "normal" actions vs "confirm" inline stop confirmation
+        self._action_stack = Gtk.Stack()
+        self._action_stack.set_transition_type(
+            Gtk.StackTransitionType.CROSSFADE
+        )
+        self._action_stack.set_hhomogeneous(False)
+
+        # Page 1: Normal compact actions
+        normal_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+        self._details_toggle_btn = Gtk.ToggleButton(label="Details")
+        self._details_toggle_btn.add_css_class("flat")
+        self._details_toggle_btn.set_tooltip_text(
+            "Toggle inline command line, directory, and interface details"
+        )
+        self._details_toggle_btn.connect(
+            "toggled",
+            lambda btn: self._details_revealer.set_reveal_child(btn.get_active()),
+        )
+        normal_actions.append(self._details_toggle_btn)
+
+        self._browser_btn = Gtk.Button(icon_name="web-browser-symbolic")
+        self._browser_btn.add_css_class("flat")
+        self._browser_btn.set_tooltip_text("Open http://localhost:<port> in browser")
+        self._browser_btn.set_sensitive(False)
+        self._browser_btn.connect("clicked", self._on_open_browser_clicked)
+        normal_actions.append(self._browser_btn)
+
+        self._folder_btn = Gtk.Button(icon_name="folder-open-symbolic")
+        self._folder_btn.add_css_class("flat")
+        self._folder_btn.set_tooltip_text("Open working directory in Files")
+        self._folder_btn.set_sensitive(False)
+        self._folder_btn.connect("clicked", self._on_open_folder_clicked)
+        normal_actions.append(self._folder_btn)
+
+        self._copy_btn = Gtk.Button(icon_name="edit-copy-symbolic")
+        self._copy_btn.add_css_class("flat")
+        self._copy_btn.set_tooltip_text("Copy details (Ctrl+C)")
+        self._copy_btn.set_sensitive(False)
+        self._copy_btn.connect("clicked", self._on_copy_clicked)
+        normal_actions.append(self._copy_btn)
+
+        self._stop_trigger_btn = Gtk.Button(label="Stop")
+        self._stop_trigger_btn.add_css_class("destructive-action")
+        self._stop_trigger_btn.set_tooltip_text("Stop process or service (Delete)")
+        self._stop_trigger_btn.set_sensitive(False)
+        self._stop_trigger_btn.connect("clicked", lambda *_: self._show_inline_confirm())
+        normal_actions.append(self._stop_trigger_btn)
+
+        self._action_stack.add_named(normal_actions, "normal")
+
+        # Page 2: Inline single-window confirmation (no popup window!)
+        confirm_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+        self._confirm_term_btn = Gtk.Button(label="Stop (SIGTERM)")
+        self._confirm_term_btn.add_css_class("suggested-action")
+        self._confirm_term_btn.connect(
+            "clicked", lambda *_: self._execute_inline_kill(force=False)
+        )
+        confirm_actions.append(self._confirm_term_btn)
+
+        self._confirm_kill_btn = Gtk.Button(label="Force (SIGKILL)")
+        self._confirm_kill_btn.add_css_class("destructive-action")
+        self._confirm_kill_btn.connect(
+            "clicked", lambda *_: self._execute_inline_kill(force=True)
+        )
+        confirm_actions.append(self._confirm_kill_btn)
+
+        self._confirm_unit_btn = Gtk.Button(label="Stop Service")
+        self._confirm_unit_btn.add_css_class("destructive-action")
+        self._confirm_unit_btn.set_visible(False)
+        self._confirm_unit_btn.connect(
+            "clicked", lambda *_: self._execute_inline_stop_unit()
+        )
+        confirm_actions.append(self._confirm_unit_btn)
+
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.add_css_class("flat")
+        cancel_btn.connect("clicked", lambda *_: self._cancel_inline_confirm())
+        confirm_actions.append(cancel_btn)
+
+        self._action_stack.add_named(confirm_actions, "confirm")
+        bottom_bar.append(self._action_stack)
+
+        root_box.append(bottom_bar)
 
         self._rebuild_columns()
 
-    def _build_columns_popover(self) -> Gtk.Popover:
+    def _build_view_popover(self) -> Gtk.Popover:
         popover = Gtk.Popover()
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_margin_top(10)
-        box.set_margin_bottom(10)
-        box.set_margin_start(12)
-        box.set_margin_end(12)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
 
-        heading = Gtk.Label(label="Visible Columns")
-        heading.set_xalign(0.0)
-        heading.add_css_class("heading")
-        box.append(heading)
+        # Section 1: Quick Filters inside Popover (keeps main window clean)
+        filt_heading = Gtk.Label(label="Filters")
+        filt_heading.set_xalign(0.0)
+        filt_heading.add_css_class("heading")
+        box.append(filt_heading)
 
-        sub = Gtk.Label(label="Default: PID, Name, Port")
-        sub.set_xalign(0.0)
-        sub.add_css_class("dim-label")
-        box.append(sub)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        self._protocol_dropdown = Gtk.DropDown.new_from_strings(
+            ["All Protocols", "TCP Only", "UDP Only"]
+        )
+        self._scope_dropdown = Gtk.DropDown.new_from_strings(
+            ["All Scopes", "Loopback", "Wildcard", "Interface", "Multicast"]
+        )
+        self._attribution_dropdown = Gtk.DropDown.new_from_strings(
+            ["All Owners", "My Processes", "System"]
+        )
+        self._restore_filter_dropdowns()
 
-        for col_key, col_label in ALL_COLUMNS:
+        for row_idx, (title, dd) in enumerate(
+            (
+                ("Protocol", self._protocol_dropdown),
+                ("Scope", self._scope_dropdown),
+                ("Owner", self._attribution_dropdown),
+            )
+        ):
+            lbl = Gtk.Label(label=title)
+            lbl.set_xalign(0.0)
+            lbl.add_css_class("dim-label")
+            dd.set_hexpand(True)
+            dd.connect("notify::selected", self._on_filter_dropdown_changed)
+            grid.attach(lbl, 0, row_idx, 1, 1)
+            grid.attach(dd, 1, row_idx, 1, 1)
+        box.append(grid)
+
+        # Behavior toggles
+        self._group_switch = Gtk.CheckButton(
+            label="Group multi-interface ports (e.g. ×10)"
+        )
+        self._group_switch.set_active(self._view_config.group_interfaces)
+        self._group_switch.connect("toggled", self._on_group_interfaces_toggled)
+        box.append(self._group_switch)
+
+        self._auto_switch = Gtk.CheckButton(
+            label="Auto-refresh every 3 seconds"
+        )
+        self._auto_switch.set_active(self._view_config.auto_refresh)
+        self._auto_switch.connect("toggled", self._on_auto_refresh_toggled)
+        box.append(self._auto_switch)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep.set_margin_top(2)
+        sep.set_margin_bottom(2)
+        box.append(sep)
+
+        # Section 2: Visible Columns (2-column compact grid)
+        col_heading_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        col_heading = Gtk.Label(label="Columns")
+        col_heading.set_xalign(0.0)
+        col_heading.set_hexpand(True)
+        col_heading.add_css_class("heading")
+        col_heading_row.append(col_heading)
+
+        default_btn = Gtk.Button(label="Default (3)")
+        default_btn.add_css_class("flat")
+        default_btn.set_tooltip_text("Reset to PID, Name, Port")
+        default_btn.connect("clicked", self._on_preset_default_clicked)
+        col_heading_row.append(default_btn)
+
+        all_btn = Gtk.Button(label="All (12)")
+        all_btn.add_css_class("flat")
+        all_btn.connect("clicked", self._on_preset_all_clicked)
+        col_heading_row.append(all_btn)
+        box.append(col_heading_row)
+
+        col_grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        for idx, (col_key, col_label) in enumerate(ALL_COLUMNS):
             chk = Gtk.CheckButton(label=col_label)
             chk.set_active(col_key in self._view_config.visible_columns)
             chk.connect("toggled", self._on_column_check_toggled, col_key)
             self._column_check_buttons[col_key] = chk
-            box.append(chk)
+            col_grid.attach(chk, idx % 2, idx // 2, 1, 1)
+        box.append(col_grid)
 
-        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        sep.set_margin_top(4)
-        sep.set_margin_bottom(4)
-        box.append(sep)
-
-        self._group_chk = Gtk.CheckButton(
-            label="Group Multi-Interface Ports (e.g. ×10)"
-        )
-        self._group_chk.set_active(self._view_config.group_interfaces)
-        self._group_chk.connect("toggled", self._on_group_interfaces_toggled)
-        box.append(self._group_chk)
-
-        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        preset_row.set_margin_top(6)
-
-        default_btn = Gtk.Button(label="Default (PID, Name, Port)")
-        default_btn.connect("clicked", self._on_preset_default_clicked)
-        preset_row.append(default_btn)
-
-        all_btn = Gtk.Button(label="Show All")
-        all_btn.connect("clicked", self._on_preset_all_clicked)
-        preset_row.append(all_btn)
-
-        box.append(preset_row)
         popover.set_child(box)
         return popover
+
+    def _on_mode_pill_toggled(
+        self, button: Gtk.ToggleButton, mode: ConnectionMode
+    ) -> None:
+        if self._updating_filters or not button.get_active():
+            return
+        filt = self._current_filter(override_mode=mode)
+        self._view_config = self._view_config.with_filters(
+            protocol=filt.protocol,
+            bind_scope=filt.bind_scope,
+            attribution=filt.attribution,
+            connection_mode=mode,
+        )
+        self._config_store.save(self._view_config)
+        self.refresh_bindings()
 
     def _sync_column_checkboxes(self) -> None:
         self._updating_checks = True
         try:
             for key, btn in self._column_check_buttons.items():
                 btn.set_active(key in self._view_config.visible_columns)
-            self._group_chk.set_active(self._view_config.group_interfaces)
             self._group_switch.set_active(self._view_config.group_interfaces)
         finally:
             self._updating_checks = False
@@ -437,14 +529,6 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         self._sync_column_checkboxes()
         self.refresh_bindings()
 
-    def _on_group_switch_toggled(self, switch: Gtk.Switch, *_: object) -> None:
-        if self._updating_checks:
-            return
-        self._view_config = self._view_config.with_group_interfaces(switch.get_active())
-        self._config_store.save(self._view_config)
-        self._sync_column_checkboxes()
-        self.refresh_bindings()
-
     def _on_preset_default_clicked(self, *_: object) -> None:
         self._view_config = self._view_config.with_default_columns()
         self._config_store.save(self._view_config)
@@ -459,22 +543,14 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         self._rebuild_columns()
         self.refresh_bindings()
 
-    def _on_auto_refresh_toggled(self, switch: Gtk.Switch, *_: object) -> None:
-        self._view_config = self._view_config.with_auto_refresh(switch.get_active())
+    def _on_auto_refresh_toggled(self, button: Gtk.CheckButton) -> None:
+        self._view_config = self._view_config.with_auto_refresh(button.get_active())
         self._config_store.save(self._view_config)
         self._sync_timer()
 
     def _restore_filter_dropdowns(self) -> None:
         self._updating_filters = True
         try:
-            mode_map = {
-                ConnectionMode.LISTENING: 0,
-                ConnectionMode.ACTIVE: 1,
-                ConnectionMode.ALL: 2,
-            }
-            self._mode_dropdown.set_selected(
-                mode_map.get(self._view_config.connection_mode, 0)
-            )
             proto_map = {None: 0, Protocol.TCP: 1, Protocol.UDP: 2}
             self._protocol_dropdown.set_selected(
                 proto_map.get(self._view_config.protocol_filter, 0)
@@ -528,15 +604,11 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             self._adapter.refresh_elevated_snapshot()
         self.refresh_bindings()
 
-    def _current_filter(self) -> BindingFilter:
+    def _current_filter(
+        self, override_mode: Optional[ConnectionMode] = None
+    ) -> BindingFilter:
         query = self._search_entry.get_text()
-
-        mode_idx = self._mode_dropdown.get_selected()
-        connection_mode = ConnectionMode.LISTENING
-        if mode_idx == 1:
-            connection_mode = ConnectionMode.ACTIVE
-        elif mode_idx == 2:
-            connection_mode = ConnectionMode.ALL
+        connection_mode = override_mode or self._view_config.connection_mode
 
         proto_idx = self._protocol_dropdown.get_selected()
         protocol: Optional[Protocol] = None
@@ -614,10 +686,10 @@ class PortInspectorWindow(Adw.ApplicationWindow):
     ) -> None:
         lbl = Gtk.Label()
         lbl.set_xalign(0.0)
-        lbl.set_margin_top(4)
-        lbl.set_margin_bottom(4)
-        lbl.set_margin_start(6)
-        lbl.set_margin_end(6)
+        lbl.set_margin_top(6)
+        lbl.set_margin_bottom(6)
+        lbl.set_margin_start(8)
+        lbl.set_margin_end(8)
         lbl.set_ellipsize(Pango.EllipsizeMode.END)
         if col_key == "port":
             lbl.add_css_class("port-badge")
@@ -666,12 +738,10 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         items = [BindingRowItem(b) for b in displayed]
         self._store.splice(0, self._store.get_n_items(), items)
 
-        cols_summary = ", ".join(
-            dict(ALL_COLUMNS)[k] for k in self._view_config.visible_columns
-        )
-        self._title_widget.set_subtitle(
-            f"Showing {len(displayed)} of {total_for_mode} Port Bindings  •  Columns: {cols_summary}"
-        )
+        if len(displayed) == total_for_mode:
+            self._count_label.set_label(f"{len(displayed)}")
+        else:
+            self._count_label.set_label(f"{len(displayed)}/{total_for_mode}")
 
         if not displayed:
             self._update_detail_panel(None)
@@ -694,6 +764,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
     def _on_selection_changed(
         self, selection: Gtk.SingleSelection, *_: object
     ) -> None:
+        self._cancel_inline_confirm()
         item = selection.get_selected_item()
         if isinstance(item, BindingRowItem):
             self._update_detail_panel(item.binding)
@@ -703,54 +774,70 @@ class PortInspectorWindow(Adw.ApplicationWindow):
     def _update_detail_panel(self, binding: Optional[PortBinding]) -> None:
         self._selected_binding = binding
         if binding is None:
-            self._detail_title.set_label(
-                "No Port Bindings match the current filter."
-            )
+            self._detail_title.set_label("No matching Port Bindings")
             self._detail_meta.set_label("")
             self._browser_btn.set_sensitive(False)
             self._folder_btn.set_sensitive(False)
             self._copy_btn.set_sensitive(False)
-            self._unit_btn.set_visible(False)
-            self._term_btn.set_sensitive(False)
-            self._kill_btn.set_sensitive(False)
+            self._stop_trigger_btn.set_sensitive(False)
             return
 
-        pid_text = (
-            f"PID {binding.pid}"
-            if binding.pid is not None
-            else "Unattributed (root/system)"
-        )
-        unit_suffix = (
-            f"  •  Unit: {binding.managed_unit}" if binding.managed_unit else ""
-        )
+        pid_part = f"PID {binding.pid}" if binding.pid is not None else "System"
+        cwd_part = f"  •  {binding.cwd}" if binding.cwd else ""
+        unit_part = f"  •  {binding.managed_unit}" if binding.managed_unit else ""
         self._detail_title.set_label(
-            f"Port {binding.port}/{binding.protocol.value}  •  {binding.name} ({pid_text}){unit_suffix}"
+            f":{binding.port}/{binding.protocol.value}   {binding.name} ({pid_part}){unit_part}{cwd_part}"
         )
 
         addresses_text = format_binding_field(binding, "local_address")
         meta_lines = [
-            f"Bound Addresses ({binding.interface_count}): {addresses_text} ({binding.bind_scope.value})   |   State: {binding.state}   |   Peer: {binding.peer_endpoint}   |   Owner: {format_binding_field(binding, 'owner')}",
-            f"Command Line:  {binding.cmdline or '—'}",
-            f"Working Dir:   {binding.cwd or '—'}",
+            f"Addresses ({binding.interface_count}): {addresses_text} ({binding.bind_scope.value})  •  State: {binding.state}  •  Peer: {binding.peer_endpoint}  •  Owner: {format_binding_field(binding, 'owner')}",
+            f"Command:   {binding.cmdline or '—'}",
+            f"Directory: {binding.cwd or '—'}",
         ]
         self._detail_meta.set_label("\n".join(meta_lines))
 
         self._browser_btn.set_sensitive(binding.protocol == Protocol.TCP)
         self._folder_btn.set_sensitive(bool(binding.cwd))
         self._copy_btn.set_sensitive(True)
+        self._stop_trigger_btn.set_sensitive(
+            (not binding.is_unattributed) or bool(binding.managed_unit)
+        )
 
-        if binding.managed_unit:
-            self._unit_btn.set_visible(True)
-            is_docker = binding.managed_unit.startswith("docker:")
-            self._unit_btn.set_label(
-                "Stop Container" if is_docker else f"Stop {binding.managed_unit}"
-            )
+    def _show_inline_confirm(self) -> None:
+        if self._selected_binding is None:
+            return
+        b = self._selected_binding
+        if b.is_unattributed and not b.managed_unit:
+            return
+        self._confirm_term_btn.set_visible(not b.is_unattributed)
+        self._confirm_kill_btn.set_visible(not b.is_unattributed)
+        if b.managed_unit:
+            self._confirm_unit_btn.set_visible(True)
+            self._confirm_unit_btn.set_label(f"Stop {b.managed_unit}")
         else:
-            self._unit_btn.set_visible(False)
+            self._confirm_unit_btn.set_visible(False)
+        self._action_stack.set_visible_child_name("confirm")
 
-        can_kill = not binding.is_unattributed
-        self._term_btn.set_sensitive(can_kill)
-        self._kill_btn.set_sensitive(can_kill)
+    def _cancel_inline_confirm(self) -> None:
+        if hasattr(self, "_action_stack"):
+            self._action_stack.set_visible_child_name("normal")
+
+    def _execute_inline_kill(self, force: bool) -> None:
+        self._cancel_inline_confirm()
+        if self._selected_binding is None or self._selected_binding.pid is None:
+            return
+        outcome = self._inspector.kill_pid(self._selected_binding.pid, force=force)
+        self._show_toast(outcome.message)
+        self._on_manual_refresh_clicked()
+
+    def _execute_inline_stop_unit(self) -> None:
+        self._cancel_inline_confirm()
+        if self._selected_binding is None or not self._selected_binding.managed_unit:
+            return
+        outcome = self._inspector.stop_unit(self._selected_binding.managed_unit)
+        self._show_toast(outcome.message)
+        self._on_manual_refresh_clicked()
 
     def _show_toast(self, text: str) -> None:
         toast = Adw.Toast.new(text)
@@ -766,7 +853,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self._show_toast(f"Opening {url} in browser…")
+        self._show_toast(f"Opening {url}…")
 
     def _on_open_folder_clicked(self, *_: object) -> None:
         if self._selected_binding is None or not self._selected_binding.cwd:
@@ -777,7 +864,7 @@ class PortInspectorWindow(Adw.ApplicationWindow):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self._show_toast(f"Opening {cwd} in Files…")
+        self._show_toast(f"Opening {cwd}…")
 
     def _on_copy_clicked(self, *_: object) -> None:
         if self._selected_binding is None:
@@ -797,85 +884,22 @@ class PortInspectorWindow(Adw.ApplicationWindow):
         if display is not None:
             clipboard = display.get_clipboard()
             clipboard.set(summary)
-            self._show_toast(f"Copied Port {b.port} ({b.name}) details to clipboard")
-
-    def _on_stop_unit_clicked(self, *_: object) -> None:
-        if self._selected_binding is None or not self._selected_binding.managed_unit:
-            return
-        unit = self._selected_binding.managed_unit
-        dialog = Adw.AlertDialog.new(
-            f"Stop {unit}?",
-            f"This will stop the Managed Unit '{unit}' supervising port {self._selected_binding.port} so it does not auto-respawn.",
-        )
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("confirm", f"Stop {unit}")
-        dialog.set_response_appearance(
-            "confirm", Adw.ResponseAppearance.DESTRUCTIVE
-        )
-        dialog.set_default_response("confirm")
-        dialog.set_close_response("cancel")
-        dialog.connect("response", self._on_stop_unit_dialog_response, unit)
-        dialog.present(self)
-
-    def _on_stop_unit_dialog_response(
-        self, _dialog: Adw.AlertDialog, response: str, unit: str
-    ) -> None:
-        if response != "confirm":
-            return
-        outcome = self._inspector.stop_unit(unit)
-        self._show_toast(outcome.message)
-        self._on_manual_refresh_clicked()
-
-    def _on_kill_clicked(self, force: bool) -> None:
-        if self._selected_binding is None or self._selected_binding.pid is None:
-            return
-        b = self._selected_binding
-        sig_name = "SIGKILL (Force Kill)" if force else "SIGTERM (Graceful Stop)"
-        unit_note = (
-            f"\n\nNote: This process belongs to '{b.managed_unit}', which may restart it unless you stop the service."
-            if b.managed_unit
-            else ""
-        )
-        dialog = Adw.AlertDialog.new(
-            f"Stop {b.name} (PID {b.pid})?",
-            f"This will send {sig_name} to {b.name} (PID {b.pid}) holding port {b.port}/{b.protocol.value}.{unit_note}",
-        )
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("confirm", "Force Kill" if force else "Stop Application")
-        dialog.set_response_appearance(
-            "confirm",
-            Adw.ResponseAppearance.DESTRUCTIVE
-            if force
-            else Adw.ResponseAppearance.SUGGESTED,
-        )
-        dialog.set_default_response("confirm")
-        dialog.set_close_response("cancel")
-        dialog.connect("response", self._on_kill_dialog_response, b.pid, force)
-        dialog.present(self)
-
-    def _on_kill_dialog_response(
-        self, _dialog: Adw.AlertDialog, response: str, pid: int, force: bool
-    ) -> None:
-        if response != "confirm":
-            return
-        outcome = self._inspector.kill_pid(pid, force=force)
-        self._show_toast(outcome.message)
-        self._on_manual_refresh_clicked()
+            self._show_toast(f"Copied Port {b.port} ({b.name})")
 
     def _on_elevate_clicked(self, *_: object) -> None:
         if self._adapter.elevated:
             self._adapter.clear_elevated_snapshot()
-            self._elevate_btn.set_label("Unlock System Ports")
-            self._show_toast("Returned to standard unprivileged view")
+            self._elevate_btn.set_icon_name("changes-prevent-symbolic")
+            self._show_toast("Returned to unprivileged view")
             self.refresh_bindings()
             return
 
         if self._adapter.refresh_elevated_snapshot():
-            self._elevate_btn.set_label("Lock System Ports")
-            self._show_toast("Elevated snapshot & /proc metadata loaded via Polkit")
+            self._elevate_btn.set_icon_name("changes-allow-symbolic")
+            self._show_toast("Unlocked system ports via Polkit")
             self.refresh_bindings()
         else:
-            self._show_toast("Polkit elevation cancelled or unavailable")
+            self._show_toast("Polkit elevation cancelled")
 
 
 class PortInspectorApp(Adw.Application):
