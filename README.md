@@ -1,5 +1,7 @@
 # Ubuntu Port Inspector
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A minimalist, single-window **Ubuntu 26.04 LTS desktop application** (built with **Python 3**, **GTK 4 `Gtk.ColumnView`**, and **Libadwaita**) and companion CLI that shows **which local ports are open or actively connected** and **which application, systemd service, or Docker container owns them**.
 
 ---
@@ -22,6 +24,15 @@ A minimalist, single-window **Ubuntu 26.04 LTS desktop application** (built with
 ## Requirements
 
 - Ubuntu / Linux with Python 3.10+, `iproute2` (`ss`), and PyGObject (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1` — pre-installed on Ubuntu 26.04 LTS).
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/tanvir70/ports.git
+cd ports
+```
 
 ---
 
@@ -60,3 +71,9 @@ A minimalist, single-window **Ubuntu 26.04 LTS desktop application** (built with
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## License
+
+This project is open source and available under the [MIT License](LICENSE).
