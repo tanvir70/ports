@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build Ubuntu .deb package
+        run: bash scripts/build-deb.sh "${GITHUB_REF_NAME}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEB_FILE="$(ls dist/*.deb | head -n1)"
+          DEB_NAME="$(basename "${DEB_FILE}")"
+          NOTES=$(printf '### Install on Ubuntu\n\nDownload `%s` below and install with:\n\n```bash\nsudo apt install ./%s\nubuntu-ports\n```' "${DEB_NAME}" "${DEB_NAME}")
+          gh release create "${GITHUB_REF_NAME}" "${DEB_FILE}" \
+            --title "Ubuntu Port Inspector ${GITHUB_REF_NAME}" \
+            --notes "${NOTES}" \
+            --generate-notes

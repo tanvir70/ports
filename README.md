@@ -29,9 +29,21 @@ A minimalist, single-window **Ubuntu 26.04 LTS desktop application** (built with
 
 ## Installation
 
+### Option 1: Install `.deb` Package (Ubuntu)
+
+Download the latest `.deb` from [GitHub Releases](https://github.com/tanvir70/ports/releases) and install it:
+
+```bash
+sudo apt install ./ubuntu-ports_*.deb
+ubuntu-ports
+```
+
+### Option 2: Run from Source
+
 ```bash
 git clone https://github.com/tanvir70/ports.git
 cd ports
+./ports
 ```
 
 ---
